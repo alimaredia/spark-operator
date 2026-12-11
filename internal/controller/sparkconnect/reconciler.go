@@ -234,7 +234,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (reconcile
 	}
 
 	if ptr.Deref(conn.Spec.Suspend, false) {
-		return r.reconcileSuspendedSparkConnect(ctx, conn)
+		switch conn.Status.State {
+		case v1alpha1.SparkConnectStateSuspending:
+			return r.reconcileSuspendingSparkConnect(ctx, conn)
+		case v1alpha1.SparkConnectStateSuspended:
+			// The Spark Connect resources are deleted once the state becomes Suspended;
+			// nothing is recreated until spec.suspend is cleared.
+			return reconcile.Result{}, nil
+		default:
+			return r.transitionToSuspendingSparkConnect(ctx, conn)
+		}
 	}
 
 	logger.Info("Reconciling SparkConnect")
@@ -266,9 +275,27 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (reconcile
 	return reconcile.Result{}, nil
 }
 
-// reconcileSuspendedSparkConnect tears down the Spark Connect resources of a SparkConnect
-// with spec.suspend set to true and keeps it in the Suspended state until the flag is cleared.
-func (r *Reconciler) reconcileSuspendedSparkConnect(ctx context.Context, conn *v1alpha1.SparkConnect) (reconcile.Result, error) {
+// transitionToSuspendingSparkConnect transitions the SparkConnect to the Suspending state.
+func (r *Reconciler) transitionToSuspendingSparkConnect(ctx context.Context, conn *v1alpha1.SparkConnect) (reconcile.Result, error) {
+	logger := ctrl.LoggerFrom(ctx)
+
+	conn.Status.State = v1alpha1.SparkConnectStateSuspending
+	conn.Status.LastUpdateTime = metav1.Now()
+	if err := r.client.Status().Update(ctx, conn); err != nil {
+		if errors.IsConflict(err) {
+			logger.V(1).Info("conflict updating SparkConnect status")
+			return ctrl.Result{Requeue: true}, nil
+		}
+		return reconcile.Result{}, fmt.Errorf("failed to update SparkConnect status: %v", err)
+	}
+
+	logger.Info("SparkConnect is suspending", "name", conn.Name, "namespace", conn.Namespace)
+	return reconcile.Result{}, nil
+}
+
+// reconcileSuspendingSparkConnect deletes the Spark Connect resources and transitions the
+// SparkConnect to the Suspended state once they are all deleted.
+func (r *Reconciler) reconcileSuspendingSparkConnect(ctx context.Context, conn *v1alpha1.SparkConnect) (reconcile.Result, error) {
 	logger := ctrl.LoggerFrom(ctx)
 
 	// The deletion is re-issued on every reconcile so Pods re-created by a terminating
@@ -278,7 +305,12 @@ func (r *Reconciler) reconcileSuspendedSparkConnect(ctx context.Context, conn *v
 		return reconcile.Result{}, err
 	}
 
-	if conn.Status.State == v1alpha1.SparkConnectStateSuspended {
+	deleted, err := r.validateSparkConnectResourceDeletion(ctx, conn)
+	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to validate resource deletion for SparkConnect %s/%s: %v", conn.Namespace, conn.Name, err)
+	}
+	if !deleted {
+		logger.V(1).Info("SparkConnect resources are being deleted", "name", conn.Name, "namespace", conn.Namespace)
 		return reconcile.Result{}, nil
 	}
 
@@ -287,7 +319,6 @@ func (r *Reconciler) reconcileSuspendedSparkConnect(ctx context.Context, conn *v
 	conn.Status.Executors = nil
 	meta.RemoveStatusCondition(&conn.Status.Conditions, string(v1alpha1.SparkConnectConditionServerPodReady))
 	conn.Status.LastUpdateTime = metav1.Now()
-
 	if err := r.client.Status().Update(ctx, conn); err != nil {
 		if errors.IsConflict(err) {
 			logger.V(1).Info("conflict updating SparkConnect status")
@@ -298,6 +329,22 @@ func (r *Reconciler) reconcileSuspendedSparkConnect(ctx context.Context, conn *v
 
 	logger.Info("SparkConnect suspended", "name", conn.Name, "namespace", conn.Namespace)
 	return reconcile.Result{}, nil
+}
+
+// validateSparkConnectResourceDeletion returns true once the server Pod, the executor Pods
+// created by the server, and the server Service are all deleted.
+func (r *Reconciler) validateSparkConnectResourceDeletion(ctx context.Context, conn *v1alpha1.SparkConnect) (bool, error) {
+	if err := r.client.Get(ctx, client.ObjectKey{Name: GetServerPodName(conn), Namespace: conn.Namespace}, &corev1.Pod{}); !errors.IsNotFound(err) {
+		return false, err
+	}
+	if err := r.client.Get(ctx, client.ObjectKey{Name: GetServerServiceName(conn), Namespace: conn.Namespace}, &corev1.Service{}); !errors.IsNotFound(err) {
+		return false, err
+	}
+	executorPods, err := r.listExecutorPods(ctx, conn)
+	if err != nil {
+		return false, err
+	}
+	return len(executorPods.Items) == 0, nil
 }
 
 // deleteSparkConnectResources deletes the server Pod, the executor Pods created by the

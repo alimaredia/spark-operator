@@ -224,6 +224,7 @@ const (
 	SparkConnectStateReady        SparkConnectState = "Ready"
 	SparkConnectStateNotReady     SparkConnectState = "NotReady"
 	SparkConnectStateFailed       SparkConnectState = "Failed"
+	SparkConnectStateSuspending   SparkConnectState = "Suspending"
 	SparkConnectStateSuspended    SparkConnectState = "Suspended"
 )
 

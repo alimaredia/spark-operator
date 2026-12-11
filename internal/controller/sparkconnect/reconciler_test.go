@@ -942,7 +942,7 @@ var _ = Describe("SparkConnect suspend and resume", func() {
 	})
 
 	Context("when spec.suspend is set to true", func() {
-		It("should delete the server pod, executor pods and service, and keep the ConfigMap", func() {
+		It("should transition to Suspending before the resources are deleted", func() {
 			serverPod := createServerPod()
 			executorPod := createExecutorPod(conn.Name + "-exec-1")
 			svc := createServerService()
@@ -951,7 +951,17 @@ var _ = Describe("SparkConnect suspend and resume", func() {
 
 			suspend()
 
+			By("Recording the intent to suspend without deleting resources yet")
 			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+
+			stored := getConn()
+			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateSuspending))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(serverPod), &corev1.Pod{})).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(executorPod), &corev1.Pod{})).To(Succeed())
+
+			By("Deleting the resources and transitioning to Suspended")
+			_, err = reconciler.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
 
 			expectGone(serverPod)
@@ -961,39 +971,77 @@ var _ = Describe("SparkConnect suspend and resume", func() {
 			storedCM := &corev1.ConfigMap{}
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cm), storedCM)).To(Succeed())
 
-			stored := getConn()
+			stored = getConn()
 			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateSuspended))
 			Expect(stored.Status.Server).To(Equal(v1alpha1.SparkConnectServerStatus{}))
 			Expect(stored.Status.Executors).To(BeNil())
 			Expect(meta.FindStatusCondition(stored.Status.Conditions, string(v1alpha1.SparkConnectConditionServerPodReady))).To(BeNil())
+			lastUpdateTime := stored.Status.LastUpdateTime
+
+			By("Skipping the status update on subsequent reconciles")
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+
+			stored = getConn()
+			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateSuspended))
+			Expect(stored.Status.LastUpdateTime).To(Equal(lastUpdateTime))
 		})
 
-		It("should stay idempotent and clean up re-created executor pods", func() {
+		It("should remain Suspending while executor Pods are being deleted and clean up re-created Pods", func() {
 			serverPod := createServerPod()
-			createServerService()
+			stuckExecutor := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       conn.Name + "-exec-stuck",
+					Namespace:  conn.Namespace,
+					Labels:     GetExecutorSelectorLabels(conn),
+					Finalizers: []string{"sparkconnect.testing/hold"},
+				},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: common.Spark3DefaultExecutorContainerName, Image: "example.com/spark:4.0.0"}}},
+			}
+			Expect(k8sClient.Create(ctx, stuckExecutor)).To(Succeed())
+			DeferCleanup(func() error {
+				return client.IgnoreNotFound(k8sClient.Delete(ctx, stuckExecutor))
+			})
+			svc := createServerService()
 			setRunningStatus()
 
 			suspend()
 
 			_, err := reconciler.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
 
+			By("Holding the Suspending state while the executor Pod is stuck terminating")
 			expectGone(serverPod)
-			stored := getConn()
-			lastUpdateTime := stored.Status.LastUpdateTime
+			expectGone(svc)
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(stuckExecutor), stuckExecutor)).To(Succeed())
+			Expect(stuckExecutor.DeletionTimestamp).NotTo(BeNil())
 
-			By("Simulating an executor pod re-created by the terminating driver")
+			stored := getConn()
+			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateSuspending))
+
+			By("Deleting executor Pods re-created by the terminating driver")
 			straggler := createExecutorPod(conn.Name + "-exec-straggler")
 
 			_, err = reconciler.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
 
 			expectGone(straggler)
+			stored = getConn()
+			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateSuspending))
 
-			By("Skipping the status update on subsequent reconciles")
+			By("Transitioning to Suspended once the stuck Pod is gone")
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(stuckExecutor), stuckExecutor)).To(Succeed())
+			stuckExecutor.Finalizers = nil
+			Expect(k8sClient.Update(ctx, stuckExecutor)).To(Succeed())
+
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+
+			expectGone(stuckExecutor)
 			stored = getConn()
 			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateSuspended))
-			Expect(stored.Status.LastUpdateTime).To(Equal(lastUpdateTime))
 		})
 	})
 
@@ -1006,6 +1054,8 @@ var _ = Describe("SparkConnect suspend and resume", func() {
 			suspend()
 
 			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
 			expectGone(serverPod)
 
