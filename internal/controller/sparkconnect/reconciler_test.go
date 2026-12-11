@@ -29,12 +29,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/kubeflow/spark-operator/v2/api/v1alpha1"
 	"github.com/kubeflow/spark-operator/v2/pkg/common"
@@ -796,4 +798,236 @@ var _ = Describe("SparkConnect GPU API validation", func() {
 		Entry("invalid vendor", false, "bad..example/gpu", int64(1)),
 		Entry("unsupported resource suffix", true, "nvidia.com/other", int64(1)),
 	)
+})
+
+var _ = Describe("SparkConnect suspend and resume", func() {
+	var (
+		ctx        context.Context
+		reconciler *Reconciler
+		conn       *v1alpha1.SparkConnect
+		request    reconcile.Request
+	)
+
+	cleanupObject := func(obj client.Object) {
+		DeferCleanup(func() error {
+			return client.IgnoreNotFound(k8sClient.Delete(ctx, obj))
+		})
+	}
+
+	createServerPod := func() *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      GetServerPodName(conn),
+				Namespace: conn.Namespace,
+				Labels:    GetServerSelectorLabels(conn),
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: common.SparkDriverContainerName, Image: "example.com/spark:4.0.0"}}},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		cleanupObject(pod)
+		return pod
+	}
+
+	createExecutorPod := func(name string) *corev1.Pod {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: conn.Namespace,
+				Labels:    GetExecutorSelectorLabels(conn),
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: common.Spark3DefaultExecutorContainerName, Image: "example.com/spark:4.0.0"}}},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
+		cleanupObject(pod)
+		return pod
+	}
+
+	createServerService := func() *corev1.Service {
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      GetServerServiceName(conn),
+				Namespace: conn.Namespace,
+				Labels:    GetCommonLabels(conn),
+			},
+			Spec: corev1.ServiceSpec{
+				Ports: []corev1.ServicePort{
+					{
+						Name:       "spark-connect-server",
+						Port:       sparkConnectServerPort,
+						TargetPort: intstr.FromInt(sparkConnectServerPort),
+						Protocol:   corev1.ProtocolTCP,
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		cleanupObject(svc)
+		return svc
+	}
+
+	createConfigMap := func() *corev1.ConfigMap {
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      GetConfigMapName(conn),
+				Namespace: conn.Namespace,
+				Labels:    GetCommonLabels(conn),
+			},
+		}
+		Expect(k8sClient.Create(ctx, cm)).To(Succeed())
+		cleanupObject(cm)
+		return cm
+	}
+
+	setRunningStatus := func() {
+		conn.Status.State = v1alpha1.SparkConnectStateReady
+		conn.Status.Server = v1alpha1.SparkConnectServerStatus{
+			PodName:     GetServerPodName(conn),
+			ServiceName: GetServerServiceName(conn),
+		}
+		conn.Status.Executors = map[string]int{"running": 1}
+		meta.SetStatusCondition(&conn.Status.Conditions, metav1.Condition{
+			Type:               string(v1alpha1.SparkConnectConditionServerPodReady),
+			Status:             metav1.ConditionTrue,
+			Reason:             string(v1alpha1.SparkConnectConditionReasonServerPodReady),
+			Message:            "Server pod is ready",
+			ObservedGeneration: conn.Generation,
+		})
+		Expect(k8sClient.Status().Update(ctx, conn)).To(Succeed())
+	}
+
+	getConn := func() *v1alpha1.SparkConnect {
+		stored := &v1alpha1.SparkConnect{}
+		Expect(k8sClient.Get(ctx, request.NamespacedName, stored)).To(Succeed())
+		return stored
+	}
+
+	expectGone := func(obj client.Object) {
+		err := k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected %s to be deleted, got %v", obj.GetName(), err)
+	}
+
+	suspend := func() {
+		stored := getConn()
+		stored.Spec.Suspend = ptr.To(true)
+		Expect(k8sClient.Update(ctx, stored)).To(Succeed())
+	}
+
+	BeforeEach(func() {
+		ctx = context.Background()
+		Expect(os.Setenv(common.EnvKubernetesServiceHost, "127.0.0.1")).To(Succeed())
+		Expect(os.Setenv(common.EnvKubernetesServicePort, "443")).To(Succeed())
+		DeferCleanup(os.Unsetenv, common.EnvKubernetesServiceHost)
+		DeferCleanup(os.Unsetenv, common.EnvKubernetesServicePort)
+
+		reconciler = &Reconciler{
+			scheme: scheme.Scheme,
+			client: k8sClient,
+		}
+
+		conn = &v1alpha1.SparkConnect{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "suspend-test-",
+				Namespace:    "default",
+			},
+			Spec: v1alpha1.SparkConnectSpec{
+				SparkVersion: "4.0.0",
+				Image:        ptr.To("example.com/spark:4.0.0"),
+			},
+		}
+		Expect(k8sClient.Create(ctx, conn)).To(Succeed())
+		request = reconcile.Request{NamespacedName: client.ObjectKeyFromObject(conn)}
+		DeferCleanup(func() error {
+			return client.IgnoreNotFound(k8sClient.Delete(ctx, conn))
+		})
+	})
+
+	Context("when spec.suspend is set to true", func() {
+		It("should delete the server pod, executor pods and service, and keep the ConfigMap", func() {
+			serverPod := createServerPod()
+			executorPod := createExecutorPod(conn.Name + "-exec-1")
+			svc := createServerService()
+			cm := createConfigMap()
+			setRunningStatus()
+
+			suspend()
+
+			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+
+			expectGone(serverPod)
+			expectGone(executorPod)
+			expectGone(svc)
+
+			storedCM := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(cm), storedCM)).To(Succeed())
+
+			stored := getConn()
+			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateSuspended))
+			Expect(stored.Status.Server).To(Equal(v1alpha1.SparkConnectServerStatus{}))
+			Expect(stored.Status.Executors).To(BeNil())
+			Expect(meta.FindStatusCondition(stored.Status.Conditions, string(v1alpha1.SparkConnectConditionServerPodReady))).To(BeNil())
+		})
+
+		It("should stay idempotent and clean up re-created executor pods", func() {
+			serverPod := createServerPod()
+			createServerService()
+			setRunningStatus()
+
+			suspend()
+
+			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+
+			expectGone(serverPod)
+			stored := getConn()
+			lastUpdateTime := stored.Status.LastUpdateTime
+
+			By("Simulating an executor pod re-created by the terminating driver")
+			straggler := createExecutorPod(conn.Name + "-exec-straggler")
+
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+
+			expectGone(straggler)
+
+			By("Skipping the status update on subsequent reconciles")
+			stored = getConn()
+			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateSuspended))
+			Expect(stored.Status.LastUpdateTime).To(Equal(lastUpdateTime))
+		})
+	})
+
+	Context("when spec.suspend is removed after suspension", func() {
+		It("should recreate the Spark Connect resources", func() {
+			serverPod := createServerPod()
+			createConfigMap()
+			setRunningStatus()
+
+			suspend()
+
+			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			expectGone(serverPod)
+
+			By("Clearing spec.suspend")
+			stored := getConn()
+			stored.Spec.Suspend = nil
+			Expect(k8sClient.Update(ctx, stored)).To(Succeed())
+
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("Recreating the server pod, service and status")
+			newServerPod := &corev1.Pod{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: GetServerPodName(conn), Namespace: conn.Namespace}, newServerPod)).To(Succeed())
+
+			newSvc := &corev1.Service{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: GetServerServiceName(conn), Namespace: conn.Namespace}, newSvc)).To(Succeed())
+
+			stored = getConn()
+			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateNotReady))
+			Expect(stored.Status.Server.PodName).To(Equal(GetServerPodName(conn)))
+			Expect(stored.Status.Server.ServiceName).To(Equal(GetServerServiceName(conn)))
+		})
+	})
 })

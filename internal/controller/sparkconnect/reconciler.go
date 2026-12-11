@@ -207,8 +207,8 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, options controller.Optio
 }
 
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update
-// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkconnects,verbs=get;list;watch
 // +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkconnects/status,verbs=update
 // +kubebuilder:rbac:groups=sparkoperator.k8s.io,resources=sparkconnects/finalizers,verbs=update
@@ -231,6 +231,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (reconcile
 	if !conn.DeletionTimestamp.IsZero() {
 		logger.Info("Skip reconciling SparkConnect in terminating state")
 		return ctrl.Result{}, nil
+	}
+
+	if ptr.Deref(conn.Spec.Suspend, false) {
+		return r.reconcileSuspendedSparkConnect(ctx, conn)
 	}
 
 	logger.Info("Reconciling SparkConnect")
@@ -260,6 +264,77 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (reconcile
 	}
 
 	return reconcile.Result{}, nil
+}
+
+// reconcileSuspendedSparkConnect tears down the Spark Connect resources of a SparkConnect
+// with spec.suspend set to true and keeps it in the Suspended state until the flag is cleared.
+func (r *Reconciler) reconcileSuspendedSparkConnect(ctx context.Context, conn *v1alpha1.SparkConnect) (reconcile.Result, error) {
+	logger := ctrl.LoggerFrom(ctx)
+
+	// The deletion is re-issued on every reconcile so Pods re-created by a terminating
+	// driver while it is being torn down do not survive the suspension.
+	if err := r.deleteSparkConnectResources(ctx, conn); err != nil {
+		logger.Error(err, "Failed to delete SparkConnect resources")
+		return reconcile.Result{}, err
+	}
+
+	if conn.Status.State == v1alpha1.SparkConnectStateSuspended {
+		return reconcile.Result{}, nil
+	}
+
+	conn.Status.State = v1alpha1.SparkConnectStateSuspended
+	conn.Status.Server = v1alpha1.SparkConnectServerStatus{}
+	conn.Status.Executors = nil
+	meta.RemoveStatusCondition(&conn.Status.Conditions, string(v1alpha1.SparkConnectConditionServerPodReady))
+	conn.Status.LastUpdateTime = metav1.Now()
+
+	if err := r.client.Status().Update(ctx, conn); err != nil {
+		if errors.IsConflict(err) {
+			logger.V(1).Info("conflict updating SparkConnect status")
+			return ctrl.Result{Requeue: true}, nil
+		}
+		return reconcile.Result{}, fmt.Errorf("failed to update SparkConnect status: %v", err)
+	}
+
+	logger.Info("SparkConnect suspended", "name", conn.Name, "namespace", conn.Namespace)
+	return reconcile.Result{}, nil
+}
+
+// deleteSparkConnectResources deletes the server Pod, the executor Pods created by the
+// server, and the server Service associated with the given SparkConnect.
+func (r *Reconciler) deleteSparkConnectResources(ctx context.Context, conn *v1alpha1.SparkConnect) error {
+	// Delete the server pod first so the terminating driver cannot re-create executor Pods
+	// while they are being deleted.
+	if err := r.client.Delete(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      GetServerPodName(conn),
+			Namespace: conn.Namespace,
+		},
+	}); err != nil && !errors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete server pod for SparkConnect %s/%s: %v", conn.Namespace, conn.Name, err)
+	}
+
+	executorPods, err := r.listExecutorPods(ctx, conn)
+	if err != nil {
+		return err
+	}
+	for i := range executorPods.Items {
+		if err := r.client.Delete(ctx, &executorPods.Items[i]); err != nil && !errors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete executor pod %s for SparkConnect %s/%s: %v",
+				executorPods.Items[i].Name, conn.Namespace, conn.Name, err)
+		}
+	}
+
+	if err := r.client.Delete(ctx, &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      GetServerServiceName(conn),
+			Namespace: conn.Namespace,
+		},
+	}); err != nil && !errors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete server service for SparkConnect %s/%s: %v", conn.Namespace, conn.Name, err)
+	}
+
+	return nil
 }
 
 // createOrUpdateConfigMap creates or updates the ConfigMap for the SparkConnect resource.

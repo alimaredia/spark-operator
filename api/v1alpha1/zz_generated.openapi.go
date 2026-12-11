@@ -792,6 +792,13 @@ func schema_spark_operator_v2_api_v1alpha1_SparkConnectSpec(ref common.Reference
 				Description: "SparkConnectSpec defines the desired state of SparkConnect.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
+					"suspend": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Suspend indicates whether the SparkConnect should be suspended. When true, the controller skips creating the Spark Connect server and executor Pods and the server Service, and deletes any that already exist. Clients must handle the resulting unavailability of the server.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
 					"sparkVersion": {
 						SchemaProps: spec.SchemaProps{
 							Description: "SparkVersion is the version of Spark the spark connect use.",

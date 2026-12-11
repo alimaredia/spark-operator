@@ -31,7 +31,7 @@ import pprint
 import re  # noqa: F401
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from typing import Any, ClassVar, Dict, List, Optional
 from kubeflow_spark_api.models.spark_v1alpha1_dependencies import SparkV1alpha1Dependencies
 from kubeflow_spark_api.models.spark_v1alpha1_dynamic_allocation import SparkV1alpha1DynamicAllocation
@@ -52,7 +52,8 @@ class SparkV1alpha1SparkConnectSpec(BaseModel):
     server: SparkV1alpha1ServerSpec = Field(description="Server is the Spark connect server specification.")
     spark_conf: Optional[Dict[str, StrictStr]] = Field(default=None, description="SparkConf carries user-specified Spark configuration properties as they would use the \"--conf\" option in spark-submit.", alias="sparkConf")
     spark_version: StrictStr = Field(description="SparkVersion is the version of Spark the spark connect use.", alias="sparkVersion")
-    __properties: ClassVar[List[str]] = ["deps", "dynamicAllocation", "executor", "hadoopConf", "image", "server", "sparkConf", "sparkVersion"]
+    suspend: Optional[StrictBool] = Field(default=None, description="Suspend indicates whether the SparkConnect should be suspended. When true, the controller skips creating the Spark Connect server and executor Pods and the server Service, and deletes any that already exist. Clients must handle the resulting unavailability of the server.")
+    __properties: ClassVar[List[str]] = ["deps", "dynamicAllocation", "executor", "hadoopConf", "image", "server", "sparkConf", "sparkVersion", "suspend"]
 
     model_config = ConfigDict(
         populate_by_name=True,
@@ -124,7 +125,8 @@ class SparkV1alpha1SparkConnectSpec(BaseModel):
             "image": obj.get("image"),
             "server": SparkV1alpha1ServerSpec.from_dict(obj["server"]) if obj.get("server") is not None else None,
             "sparkConf": obj.get("sparkConf"),
-            "sparkVersion": obj.get("sparkVersion") if obj.get("sparkVersion") is not None else ''
+            "sparkVersion": obj.get("sparkVersion") if obj.get("sparkVersion") is not None else '',
+            "suspend": obj.get("suspend")
         })
         return _obj
 

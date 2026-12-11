@@ -76,6 +76,21 @@ SparkConnectSpec
 <table>
 <tr>
 <td>
+<code>suspend</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Suspend indicates whether the SparkConnect should be suspended.
+When true, the controller skips creating the Spark Connect server and
+executor Pods and the server Service, and deletes any that already exist.
+Clients must handle the resulting unavailability of the server.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>sparkVersion</code><br/>
 <em>
 string
@@ -673,6 +688,21 @@ string
 <tbody>
 <tr>
 <td>
+<code>suspend</code><br/>
+<em>
+bool
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>Suspend indicates whether the SparkConnect should be suspended.
+When true, the controller skips creating the Spark Connect server and
+executor Pods and the server Service, and deletes any that already exist.
+Clients must handle the resulting unavailability of the server.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>sparkVersion</code><br/>
 <em>
 string
@@ -803,6 +833,8 @@ scheduler backend since Spark 3.0.</p>
 </tr><tr><td><p>&#34;Provisioning&#34;</p></td>
 <td></td>
 </tr><tr><td><p>&#34;Ready&#34;</p></td>
+<td></td>
+</tr><tr><td><p>&#34;Suspended&#34;</p></td>
 <td></td>
 </tr></tbody>
 </table>

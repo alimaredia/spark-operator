@@ -41,6 +41,9 @@ spec:
     - jsonPath: .status.server.podName
       name: PodName
       type: string
+    - jsonPath: .spec.suspend
+      name: Suspend
+      type: boolean
     name: v1alpha1
     schema:
       openAPIV3Schema:
@@ -816,6 +819,13 @@ spec:
                 description: SparkVersion is the version of Spark the spark connect
                   use.
                 type: string
+              suspend:
+                description: |-
+                  Suspend indicates whether the SparkConnect should be suspended.
+                  When true, the controller skips creating the Spark Connect server and
+                  executor Pods and the server Service, and deletes any that already exist.
+                  Clients must handle the resulting unavailability of the server.
+                type: boolean
             required:
             - executor
             - server

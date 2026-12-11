@@ -29,6 +29,7 @@ import (
 // +kubebuilder:printcolumn:JSONPath=.metadata.creationTimestamp,name=Age,type=date
 // +kubebuilder:printcolumn:JSONPath=.status.state,name="Status",type=string
 // +kubebuilder:printcolumn:JSONPath=.status.server.podName,name="PodName",type=string
+// +kubebuilder:printcolumn:JSONPath=.spec.suspend,name=Suspend,type=boolean
 // +genclient
 
 // SparkConnect is the Schema for the sparkconnections API.
@@ -51,6 +52,13 @@ type SparkConnectList struct {
 
 // SparkConnectSpec defines the desired state of SparkConnect.
 type SparkConnectSpec struct {
+	// Suspend indicates whether the SparkConnect should be suspended.
+	// When true, the controller skips creating the Spark Connect server and
+	// executor Pods and the server Service, and deletes any that already exist.
+	// Clients must handle the resulting unavailability of the server.
+	// +optional
+	Suspend *bool `json:"suspend,omitempty"`
+
 	// SparkVersion is the version of Spark the spark connect use.
 	SparkVersion string `json:"sparkVersion"`
 
@@ -216,6 +224,7 @@ const (
 	SparkConnectStateReady        SparkConnectState = "Ready"
 	SparkConnectStateNotReady     SparkConnectState = "NotReady"
 	SparkConnectStateFailed       SparkConnectState = "Failed"
+	SparkConnectStateSuspended    SparkConnectState = "Suspended"
 )
 
 type SparkConnectServerStatus struct {
