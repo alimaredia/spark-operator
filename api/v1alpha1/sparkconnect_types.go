@@ -226,6 +226,7 @@ const (
 	SparkConnectStateFailed       SparkConnectState = "Failed"
 	SparkConnectStateSuspending   SparkConnectState = "Suspending"
 	SparkConnectStateSuspended    SparkConnectState = "Suspended"
+	SparkConnectStateResuming     SparkConnectState = "Resuming"
 )
 
 type SparkConnectServerStatus struct {

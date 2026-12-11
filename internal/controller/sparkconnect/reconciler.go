@@ -246,6 +246,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (reconcile
 		}
 	}
 
+	// Transition to Resuming before recreating the resources so the resume stays observable
+	// and external schedulers can mutate the spec before the server Pod is created.
+	if conn.Status.State == v1alpha1.SparkConnectStateSuspended {
+		return r.transitionToResumingSparkConnect(ctx, conn)
+	}
+
 	logger.Info("Reconciling SparkConnect")
 
 	if conn.Status.StartTime.IsZero() {
@@ -290,6 +296,25 @@ func (r *Reconciler) transitionToSuspendingSparkConnect(ctx context.Context, con
 	}
 
 	logger.Info("SparkConnect is suspending", "name", conn.Name, "namespace", conn.Namespace)
+	return reconcile.Result{}, nil
+}
+
+// transitionToResumingSparkConnect transitions a suspended SparkConnect to the Resuming
+// state; the next reconciliation recreates the Spark Connect resources.
+func (r *Reconciler) transitionToResumingSparkConnect(ctx context.Context, conn *v1alpha1.SparkConnect) (reconcile.Result, error) {
+	logger := ctrl.LoggerFrom(ctx)
+
+	conn.Status.State = v1alpha1.SparkConnectStateResuming
+	conn.Status.LastUpdateTime = metav1.Now()
+	if err := r.client.Status().Update(ctx, conn); err != nil {
+		if errors.IsConflict(err) {
+			logger.V(1).Info("conflict updating SparkConnect status")
+			return ctrl.Result{Requeue: true}, nil
+		}
+		return reconcile.Result{}, fmt.Errorf("failed to update SparkConnect status: %v", err)
+	}
+
+	logger.Info("SparkConnect is resuming", "name", conn.Name, "namespace", conn.Namespace)
 	return reconcile.Result{}, nil
 }
 

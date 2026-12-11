@@ -1064,10 +1064,19 @@ var _ = Describe("SparkConnect suspend and resume", func() {
 			stored.Spec.Suspend = nil
 			Expect(k8sClient.Update(ctx, stored)).To(Succeed())
 
+			By("Recording the Resuming state before the resources are recreated")
 			_, err = reconciler.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
 
+			stored = getConn()
+			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateResuming))
+			podErr := k8sClient.Get(ctx, client.ObjectKey{Name: GetServerPodName(conn), Namespace: conn.Namespace}, &corev1.Pod{})
+			Expect(apierrors.IsNotFound(podErr)).To(BeTrue())
+
 			By("Recreating the server pod, service and status")
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+
 			newServerPod := &corev1.Pod{}
 			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: GetServerPodName(conn), Namespace: conn.Namespace}, newServerPod)).To(Succeed())
 
@@ -1078,6 +1087,43 @@ var _ = Describe("SparkConnect suspend and resume", func() {
 			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateNotReady))
 			Expect(stored.Status.Server.PodName).To(Equal(GetServerPodName(conn)))
 			Expect(stored.Status.Server.ServiceName).To(Equal(GetServerServiceName(conn)))
+		})
+
+		It("should transition back to Suspending when suspended while resuming", func() {
+			serverPod := createServerPod()
+			setRunningStatus()
+
+			suspend()
+
+			By("Suspending the SparkConnect")
+			_, err := reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			expectGone(serverPod)
+
+			By("Starting the resume")
+			stored := getConn()
+			stored.Spec.Suspend = nil
+			Expect(k8sClient.Update(ctx, stored)).To(Succeed())
+
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			stored = getConn()
+			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateResuming))
+
+			By("Suspending again before the resources are recreated")
+			suspend()
+
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			stored = getConn()
+			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateSuspending))
+
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			stored = getConn()
+			Expect(stored.Status.State).To(Equal(v1alpha1.SparkConnectStateSuspended))
 		})
 	})
 })
