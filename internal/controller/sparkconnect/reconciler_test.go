@@ -667,6 +667,167 @@ func memValue(q resource.Quantity) int64 {
 	return q.Value()
 }
 
+var _ = Describe("mutateServerPod with memory resources", func() {
+	var (
+		reconciler *Reconciler
+		conn       *v1alpha1.SparkConnect
+	)
+
+	BeforeEach(func() {
+		reconciler = &Reconciler{
+			scheme: scheme.Scheme,
+		}
+		Expect(os.Setenv(common.EnvKubernetesServiceHost, "127.0.0.1")).NotTo(HaveOccurred())
+		Expect(os.Setenv(common.EnvKubernetesServicePort, "443")).NotTo(HaveOccurred())
+		image := "apache/spark:4.0.0"
+		conn = &v1alpha1.SparkConnect{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-spark-connect",
+				Namespace: "test-namespace",
+				UID:       "test-uid",
+			},
+			Spec: v1alpha1.SparkConnectSpec{
+				Image:        &image,
+				SparkVersion: "4.0.0",
+				Server: v1alpha1.ServerSpec{
+					SparkPodSpec: v1alpha1.SparkPodSpec{},
+				},
+				Executor: v1alpha1.ExecutorSpec{
+					SparkPodSpec: v1alpha1.SparkPodSpec{},
+				},
+			},
+		}
+	})
+
+	AfterEach(func() {
+		Expect(os.Unsetenv(common.EnvKubernetesServiceHost)).NotTo(HaveOccurred())
+		Expect(os.Unsetenv(common.EnvKubernetesServicePort)).NotTo(HaveOccurred())
+	})
+
+	newServerPod := func() *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: conn.Namespace,
+			},
+		}
+	}
+
+	It("sets the request to server.memory plus the default overhead", func() {
+		conn.Spec.Server.Memory = ptr.To("1g")
+		pod := newServerPod()
+
+		Expect(reconciler.mutateServerPod(context.TODO(), conn, pod)).To(Succeed())
+
+		container := pod.Spec.Containers[0]
+		// 1Gi plus Spark's minimum driver memory overhead of 384Mi.
+		Expect(memValue(container.Resources.Requests[corev1.ResourceMemory])).To(Equal(int64(1476395008)))
+		Expect(container.Resources.Limits).NotTo(HaveKey(corev1.ResourceMemory))
+	})
+
+	It("floors the overhead at 384Mi for small memories", func() {
+		conn.Spec.Server.Memory = ptr.To("512m")
+		pod := newServerPod()
+
+		Expect(reconciler.mutateServerPod(context.TODO(), conn, pod)).To(Succeed())
+
+		container := pod.Spec.Containers[0]
+		// 10% of 512Mi is 51Mi, below the 384Mi minimum.
+		Expect(memValue(container.Resources.Requests[corev1.ResourceMemory])).To(Equal(int64(939524096)))
+	})
+
+	It("uses the factor from spark.kubernetes.memoryOverheadFactor when set", func() {
+		conn.Spec.Server.Memory = ptr.To("10g")
+		conn.Spec.SparkConf = map[string]string{common.SparkKubernetesMemoryOverheadFactor: "0.2"}
+		pod := newServerPod()
+
+		Expect(reconciler.mutateServerPod(context.TODO(), conn, pod)).To(Succeed())
+
+		container := pod.Spec.Containers[0]
+		// 20% of 10Gi is 2Gi.
+		Expect(memValue(container.Resources.Requests[corev1.ResourceMemory])).To(Equal(int64(12884901888)))
+	})
+
+	It("uses spark.driver.memoryOverhead when set explicitly", func() {
+		conn.Spec.Server.Memory = ptr.To("1g")
+		conn.Spec.SparkConf = map[string]string{common.SparkDriverMemoryOverhead: "512m"}
+		pod := newServerPod()
+
+		Expect(reconciler.mutateServerPod(context.TODO(), conn, pod)).To(Succeed())
+
+		container := pod.Spec.Containers[0]
+		// 1Gi plus 512Mi.
+		Expect(memValue(container.Resources.Requests[corev1.ResourceMemory])).To(Equal(int64(1610612736)))
+	})
+
+	It("overrides the template memory request, preserving other template resources", func() {
+		conn.Spec.Server.Memory = ptr.To("512m")
+		conn.Spec.Server.Template = &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name:  common.SparkDriverContainerName,
+						Image: "apache/spark:4.0.0",
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU:    resource.MustParse("1"),
+								corev1.ResourceMemory: resource.MustParse("1Gi"),
+							},
+							Limits: corev1.ResourceList{
+								corev1.ResourceMemory: resource.MustParse("2Gi"),
+							},
+						},
+					},
+				},
+			},
+		}
+		pod := newServerPod()
+
+		Expect(reconciler.mutateServerPod(context.TODO(), conn, pod)).To(Succeed())
+
+		container := pod.Spec.Containers[0]
+		Expect(cpuMilliValue(container.Resources.Requests[corev1.ResourceCPU])).To(Equal(int64(1000)))
+		// 512Mi plus the 384Mi minimum overhead.
+		Expect(memValue(container.Resources.Requests[corev1.ResourceMemory])).To(Equal(int64(939524096)))
+		Expect(memValue(container.Resources.Limits[corev1.ResourceMemory])).To(Equal(int64(2147483648)))
+	})
+
+	It("leaves the template memory request untouched when server.memory is omitted", func() {
+		conn.Spec.Server.Template = &corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name: common.SparkDriverContainerName,
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceMemory: resource.MustParse("1Gi"),
+							},
+						},
+					},
+				},
+			},
+		}
+		pod := newServerPod()
+
+		Expect(reconciler.mutateServerPod(context.TODO(), conn, pod)).To(Succeed())
+
+		container := pod.Spec.Containers[0]
+		Expect(memValue(container.Resources.Requests[corev1.ResourceMemory])).To(Equal(int64(1073741824)))
+	})
+
+	DescribeTable("rejects invalid memory configuration",
+		func(memory string, sparkConf map[string]string) {
+			conn.Spec.Server.Memory = ptr.To(memory)
+			conn.Spec.SparkConf = sparkConf
+			pod := newServerPod()
+
+			Expect(reconciler.mutateServerPod(context.TODO(), conn, pod)).NotTo(Succeed())
+		},
+		Entry("invalid memory string", "1.5g", nil),
+		Entry("invalid memory overhead", "1g", map[string]string{common.SparkDriverMemoryOverhead: "banana"}),
+		Entry("invalid overhead factor", "1g", map[string]string{common.SparkKubernetesMemoryOverheadFactor: "abc"}),
+	)
+})
+
 var _ = Describe("mutateServerPod GPU support", func() {
 	var (
 		conn       *v1alpha1.SparkConnect

@@ -63,6 +63,19 @@ func SetContainerCPUResources(
 	return container
 }
 
+// SetContainerMemoryRequest sets the memory resource request on the container and returns
+// the container. A nil request leaves the value untouched.
+func SetContainerMemoryRequest(container *corev1.Container, request *resource.Quantity) *corev1.Container {
+	if request != nil {
+		if container.Resources.Requests == nil {
+			container.Resources.Requests = corev1.ResourceList{}
+		}
+		container.Resources.Requests[corev1.ResourceMemory] = *request
+	}
+
+	return container
+}
+
 // CPURequestOrCores returns coreRequest when set, otherwise cores as a whole-CPU quantity, otherwise nil.
 func CPURequestOrCores(coreRequest *resource.Quantity, cores *int32) *resource.Quantity {
 	if coreRequest != nil {

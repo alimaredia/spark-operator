@@ -20,12 +20,14 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -53,6 +55,9 @@ const (
 	ExecutorPodTemplateFileName = "executor-pod-template.yaml"
 
 	sparkConnectServerPort = 15002
+
+	// minServerMemoryOverheadBytes is Spark's minimum driver memory overhead.
+	minServerMemoryOverheadBytes = 384 << 20
 
 	// sparkConnectServerProcessName is passed as $0 to the entrypoint shell so that
 	// shell diagnostics are attributed to a meaningful name.
@@ -404,6 +409,15 @@ func (r *Reconciler) mutateServerPod(ctx context.Context, conn *v1alpha1.SparkCo
 			conn.Spec.Server.CoreLimit,
 		)
 
+		// Setup the memory request for the Connect server container. The server pod is
+		// built by the operator, so its memory request is not, unlike for driver pods
+		// created by Spark, derived from spark.driver.memory automatically.
+		memoryRequest, err := serverMemoryRequest(conn)
+		if err != nil {
+			return fmt.Errorf("failed to compute the server memory request: %v", err)
+		}
+		container = util.SetContainerMemoryRequest(container, memoryRequest)
+
 		// Setup GPU resources.
 		if gpu := conn.Spec.Server.GPU; gpu != nil {
 			util.SetGPUResources(container, gpu.Name, gpu.Quantity)
@@ -540,6 +554,54 @@ func newSparkConnectServerReadinessProbe() *corev1.Probe {
 		TimeoutSeconds:   1,
 		FailureThreshold: 3,
 	}
+}
+
+// serverMemoryRequest returns the memory request for the Spark Connect server container:
+// spec.server.memory plus the off-heap overhead Spark would add for a driver pod, so the
+// server pod reserves what a SparkApplication driver pod with the same memory reserves.
+func serverMemoryRequest(conn *v1alpha1.SparkConnect) (*resource.Quantity, error) {
+	if conn.Spec.Server.Memory == nil || *conn.Spec.Server.Memory == "" {
+		return nil, nil
+	}
+
+	memory, err := util.ParseSparkMemoryString(*conn.Spec.Server.Memory)
+	if err != nil {
+		return nil, err
+	}
+	overhead, err := serverMemoryOverhead(conn, memory)
+	if err != nil {
+		return nil, err
+	}
+	memory.Add(*overhead)
+	return &memory, nil
+}
+
+// serverMemoryOverhead returns the off-heap memory requested on top of spec.server.memory:
+// spark.driver.memoryOverhead when set explicitly, otherwise Spark's default driver pod
+// overhead, max(spark.kubernetes.memoryOverheadFactor*memory, 384Mi) with factor 0.1.
+func serverMemoryOverhead(conn *v1alpha1.SparkConnect, memory resource.Quantity) (*resource.Quantity, error) {
+	if overhead, ok := conn.Spec.SparkConf[common.SparkDriverMemoryOverhead]; ok && overhead != "" {
+		quantity, err := util.ParseSparkMemoryString(overhead)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s: %v", common.SparkDriverMemoryOverhead, err)
+		}
+		return &quantity, nil
+	}
+
+	factor := 0.1
+	if value, ok := conn.Spec.SparkConf[common.SparkKubernetesMemoryOverheadFactor]; ok && value != "" {
+		parsed, err := strconv.ParseFloat(value, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s: %v", common.SparkKubernetesMemoryOverheadFactor, err)
+		}
+		factor = parsed
+	}
+
+	overhead := int64(float64(memory.Value()) * factor)
+	if overhead < minServerMemoryOverheadBytes {
+		overhead = minServerMemoryOverheadBytes
+	}
+	return resource.NewQuantity(overhead, resource.BinarySI), nil
 }
 
 // createOrUpdateServerService creates or updates the server service for the SparkConnect resource.
