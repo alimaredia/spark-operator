@@ -224,10 +224,33 @@ func podTemplateContainerImage(template *corev1.PodTemplateSpec, containerName s
 	return container.Image
 }
 
-// validateDynamicAllocation validates DynamicAllocation configuration.
+// validateDynamicAllocation validates DynamicAllocation configuration. Dynamic
+// allocation requires a bounded executor fleet: without maxExecutors the executor
+// count is decided by the driver at runtime and cannot be accounted for by quota
+// systems, so maxExecutors must be set in the spec or in sparkConf.
 func (v *SparkConnectValidator) validateDynamicAllocation(sc *v1alpha1.SparkConnect) error {
 	da := sc.Spec.DynamicAllocation
+	sparkConf := sc.Spec.SparkConf
+
 	if da == nil || !da.Enabled {
+		// Dynamic allocation can also be enabled directly through sparkConf.
+		if enabled, _ := strconv.ParseBool(sparkConf[common.SparkDynamicAllocationEnabled]); !enabled {
+			return nil
+		}
+	}
+
+	if da == nil || da.MaxExecutors == nil {
+		bound := sparkConf[common.SparkDynamicAllocationMaxExecutors]
+		if bound == "" {
+			return fmt.Errorf("dynamicAllocation.maxExecutors is required when dynamic allocation is enabled, otherwise the executor fleet is unbounded")
+		}
+		maxExecutors, err := strconv.ParseInt(bound, 10, 32)
+		if err != nil || maxExecutors < 0 {
+			return fmt.Errorf("invalid %s: %q", common.SparkDynamicAllocationMaxExecutors, bound)
+		}
+	}
+
+	if da == nil {
 		return nil
 	}
 

@@ -227,6 +227,70 @@ func TestSparkConnectValidatorValidateCreate_DynamicAllocationValid(t *testing.T
 	}
 }
 
+func TestSparkConnectValidatorValidateCreate_DynamicAllocationMissingMaxExecutors(t *testing.T) {
+	validator := newTestSparkConnectValidator(t)
+
+	sc := newSparkConnect()
+	sc.Spec.DynamicAllocation = &v1alpha1.DynamicAllocation{
+		Enabled:      true,
+		MinExecutors: ptr.To[int32](2),
+	}
+
+	if _, err := validator.ValidateCreate(context.Background(), sc); err == nil || !strings.Contains(err.Error(), "dynamicAllocation.maxExecutors is required") {
+		t.Fatalf("expected maxExecutors required validation error, got %v", err)
+	}
+}
+
+func TestSparkConnectValidatorValidateCreate_DynamicAllocationViaSparkConfMissingMaxExecutors(t *testing.T) {
+	validator := newTestSparkConnectValidator(t)
+
+	sc := newSparkConnect()
+	sc.Spec.SparkConf = map[string]string{common.SparkDynamicAllocationEnabled: "true"}
+
+	if _, err := validator.ValidateCreate(context.Background(), sc); err == nil || !strings.Contains(err.Error(), "dynamicAllocation.maxExecutors is required") {
+		t.Fatalf("expected maxExecutors required validation error, got %v", err)
+	}
+}
+
+func TestSparkConnectValidatorValidateCreate_DynamicAllocationViaSparkConfWithMaxExecutorsInSparkConf(t *testing.T) {
+	validator := newTestSparkConnectValidator(t)
+
+	sc := newSparkConnect()
+	sc.Spec.SparkConf = map[string]string{
+		common.SparkDynamicAllocationEnabled:      "true",
+		common.SparkDynamicAllocationMaxExecutors: "10",
+	}
+
+	if _, err := validator.ValidateCreate(context.Background(), sc); err != nil {
+		t.Fatalf("expected success for sparkConf-only dynamic allocation with a bound, got %v", err)
+	}
+}
+
+func TestSparkConnectValidatorValidateCreate_DynamicAllocationInvalidMaxExecutorsInSparkConf(t *testing.T) {
+	validator := newTestSparkConnectValidator(t)
+
+	sc := newSparkConnect()
+	sc.Spec.SparkConf = map[string]string{
+		common.SparkDynamicAllocationEnabled:      "true",
+		common.SparkDynamicAllocationMaxExecutors: "many",
+	}
+
+	if _, err := validator.ValidateCreate(context.Background(), sc); err == nil || !strings.Contains(err.Error(), "invalid "+common.SparkDynamicAllocationMaxExecutors) {
+		t.Fatalf("expected invalid maxExecutors validation error, got %v", err)
+	}
+}
+
+func TestSparkConnectValidatorValidateCreate_DynamicAllocationDisabledInSparkConfRequiresNoMaxExecutors(t *testing.T) {
+	validator := newTestSparkConnectValidator(t)
+
+	sc := newSparkConnect()
+	sc.Spec.SparkConf = map[string]string{common.SparkDynamicAllocationEnabled: "false"}
+
+	if _, err := validator.ValidateCreate(context.Background(), sc); err != nil {
+		t.Fatalf("expected success when dynamic allocation is disabled, got %v", err)
+	}
+}
+
 func TestSparkConnectValidatorValidateCreate_InvalidServerMemory(t *testing.T) {
 	validator := newTestSparkConnectValidator(t)
 
