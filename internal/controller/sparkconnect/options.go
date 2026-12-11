@@ -190,8 +190,13 @@ func driverConfOption(conn *v1alpha1.SparkConnect) ([]string, error) {
 	property = fmt.Sprintf(common.SparkKubernetesDriverLabelTemplate, common.LabelSparkConnectName)
 	args = append(args, "--conf", fmt.Sprintf("%s=%s", property, conn.Name))
 
-	// Populate SparkApplication labels to driver pod
+	// Populate SparkConnect labels to driver pod
 	for key, value := range conn.Labels {
+		// Don't propagate Kueue labels to pods owned by Spark as they interfere with
+		// the Kueue integration. Ref: https://github.com/kubeflow/spark-operator/issues/2669.
+		if strings.HasPrefix(key, common.KueueLabelPrefix) {
+			continue
+		}
 		property = fmt.Sprintf(common.SparkKubernetesDriverLabelTemplate, key)
 		args = append(args, "--conf", fmt.Sprintf("%s=%s", property, value))
 	}
@@ -227,8 +232,13 @@ func executorConfOption(conn *v1alpha1.SparkConnect) ([]string, error) {
 	property = fmt.Sprintf(common.SparkKubernetesExecutorLabelTemplate, common.LabelSparkConnectName)
 	args = append(args, "--conf", fmt.Sprintf("%s=%s", property, conn.Name))
 
-	// Populate SparkApplication labels to executor pod
+	// Populate SparkConnect labels to executor pod
 	for key, value := range conn.Labels {
+		// Don't propagate Kueue labels to pods owned by Spark as they interfere with
+		// the Kueue integration. Ref: https://github.com/kubeflow/spark-operator/issues/2669.
+		if strings.HasPrefix(key, common.KueueLabelPrefix) {
+			continue
+		}
 		property := fmt.Sprintf(common.SparkKubernetesExecutorLabelTemplate, key)
 		args = append(args, "--conf", fmt.Sprintf("%s=%s", property, value))
 	}

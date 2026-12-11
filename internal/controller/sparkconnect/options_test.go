@@ -281,6 +281,64 @@ var _ = Describe("Options functions", func() {
 		})
 	})
 
+	Context("driverConfOption and executorConfOption label propagation", func() {
+		var conn *v1alpha1.SparkConnect
+
+		BeforeEach(func() {
+			conn = &v1alpha1.SparkConnect{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-spark",
+					Namespace: "default",
+					Labels: map[string]string{
+						"environment":               "production",
+						"team":                      "data",
+						"kueue.x-k8s.io/queue-name": "user-queue",
+						"kueue.x-k8s.io/managed":    "true",
+					},
+				},
+				Spec: v1alpha1.SparkConnectSpec{
+					SparkVersion: "3.5.0",
+					Server:       v1alpha1.ServerSpec{},
+					Executor:     v1alpha1.ExecutorSpec{},
+				},
+			}
+		})
+
+		It("propagates user labels but not Kueue labels to the driver conf", func() {
+			args, err := driverConfOption(conn)
+			Expect(err).NotTo(HaveOccurred())
+			config := parsedSparkConfig(args)
+
+			Expect(config).To(HaveKeyWithValue(
+				fmt.Sprintf(common.SparkKubernetesDriverLabelTemplate, "environment"), "production"))
+			Expect(config).To(HaveKeyWithValue(
+				fmt.Sprintf(common.SparkKubernetesDriverLabelTemplate, "team"), "data"))
+			Expect(config).To(HaveKeyWithValue(
+				fmt.Sprintf(common.SparkKubernetesDriverLabelTemplate, common.LabelSparkConnectName), conn.Name))
+			for key := range config {
+				Expect(key).NotTo(ContainSubstring(common.KueueLabelPrefix),
+					"Kueue label leaked into the driver conf: %s", key)
+			}
+		})
+
+		It("propagates user labels but not Kueue labels to the executor conf", func() {
+			args, err := executorConfOption(conn)
+			Expect(err).NotTo(HaveOccurred())
+			config := parsedSparkConfig(args)
+
+			Expect(config).To(HaveKeyWithValue(
+				fmt.Sprintf(common.SparkKubernetesExecutorLabelTemplate, "environment"), "production"))
+			Expect(config).To(HaveKeyWithValue(
+				fmt.Sprintf(common.SparkKubernetesExecutorLabelTemplate, "team"), "data"))
+			Expect(config).To(HaveKeyWithValue(
+				fmt.Sprintf(common.SparkKubernetesExecutorLabelTemplate, common.LabelSparkConnectName), conn.Name))
+			for key := range config {
+				Expect(key).NotTo(ContainSubstring(common.KueueLabelPrefix),
+					"Kueue label leaked into the executor conf: %s", key)
+			}
+		})
+	})
+
 	Context("dependenciesOption", func() {
 		It("emits spark-submit dependency flags as individual arguments", func() {
 			conn := &v1alpha1.SparkConnect{
